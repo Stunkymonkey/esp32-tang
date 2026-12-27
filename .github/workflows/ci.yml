@@ -72,5 +72,6 @@ jobs:
           done
       - name: Pin ESP-IDF ${{ matrix.idf }}
         if: matrix.idf
-        run: sed -i 's/^    type: esp-idf$/&\n    version: "${{ matrix.idf }}"/' ${{ matrix.config }}
+        run: |
+          sed -i 's/^    type: esp-idf$/&\n    version: "${{ matrix.idf }}"/' ${{ matrix.config }}
       - run: esphome compile ${{ matrix.config }}
