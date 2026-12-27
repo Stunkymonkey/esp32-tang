@@ -7,14 +7,19 @@
 #include <vector>
 
 #include <ArduinoJson.h>
-#include <mbedtls/ecp.h>
+#include <psa/crypto.h>
 
 // The Tang protocol: JWK parsing, /adv signing and the ECMR exchange. Knows
 // nothing about HTTP or ESPHome entities; callers pass bytes and keys and get
 // a status and a body back.
 //
-// Not thread-safe: the DRBG is shared, so every call that takes keys must run
-// under the owner's mutex.
+// All crypto goes through PSA, which Mbed TLS 3.6 (ESP-IDF 5) and 4.x (ESP-IDF
+// 6) both offer. The exception is the ECMR multiplication: PSA's ECDH returns
+// only the X coordinate, so it uses the ECP module, which Mbed TLS 4 keeps as
+// a private API.
+//
+// Callers still serialize calls that take keys under the owner's mutex, so
+// the keys do not change underneath them.
 
 namespace esphome::tang_server {
 
@@ -24,6 +29,7 @@ static constexpr size_t TANG_THP_ALG_COUNT = 5;
 extern const char *const TANG_THP_ALGS[TANG_THP_ALG_COUNT];
 
 enum class KeyUsage : uint8_t { SIGN, EXCHANGE };
+enum class Curve : uint8_t { P256, P521 };
 
 struct TangKey {
   std::string kid;
@@ -31,10 +37,10 @@ struct TangKey {
   // key is loaded.
   std::array<std::string, TANG_THP_ALG_COUNT> thp;
   KeyUsage usage;
-  mbedtls_ecp_group_id curve_id;  // MBEDTLS_ECP_DP_SECP256R1 or MBEDTLS_ECP_DP_SECP521R1
-  uint8_t private_key[66];        // Max size for P-521
-  uint8_t public_key[132];        // Max size for P-521 (X || Y)
-  size_t key_len;                 // Actual length of private key (32 or 66)
+  Curve curve;
+  uint8_t private_key[66];  // Max size for P-521
+  uint8_t public_key[132];  // Max size for P-521 (X || Y)
+  size_t key_len;           // Actual length of private key (32 or 66)
 
   TangKey() = default;
   TangKey(const TangKey &) = default;
@@ -46,6 +52,21 @@ struct TangKey {
 
   const char *crv() const;
   const std::string &thp_by_alg(const char *alg) const;
+};
+
+/// A volatile PSA key that is destroyed, and so wiped, when it goes out of
+/// scope.
+class PsaKey {
+ public:
+  PsaKey() = default;
+  PsaKey(const PsaKey &) = delete;
+  PsaKey &operator=(const PsaKey &) = delete;
+  ~PsaKey() { psa_destroy_key(this->id); }
+
+  psa_status_t import(psa_key_type_t type, psa_key_usage_t usage, psa_algorithm_t alg, const uint8_t *data,
+                      size_t len);
+
+  mbedtls_svc_key_id_t id{MBEDTLS_SVC_KEY_ID_INIT};
 };
 
 /// Status and body of a protocol operation, for the caller to send.
@@ -84,8 +105,9 @@ std::string base64_url_encode(const uint8_t *data, size_t len);
 /// @return the decoded length, or -1 if the input is invalid or does not fit.
 int base64_url_decode(const char *input, size_t input_len, uint8_t *output, size_t max_len);
 
-/// Seeds the DRBG on first use. @return 0 on success.
-int init_rng();
+/// Initializes PSA Crypto, which seeds its random generator. Idempotent; the
+/// functions below call it themselves. @return PSA_SUCCESS (0) on success.
+psa_status_t init_crypto();
 
 /// Parses a `{"keys": [...]}` payload. Every key must be a valid EC JWK on
 /// P-256 or P-521 whose `d` matches `x`/`y`, and the set must contain a

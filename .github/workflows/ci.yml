@@ -28,7 +28,7 @@ jobs:
       - run: nix flake check -L
 
   firmware:
-    name: build ${{ matrix.config }}
+    name: build ${{ matrix.config }}${{ matrix.idf && format(' (ESP-IDF {0})', matrix.idf) || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -38,9 +38,16 @@ jobs:
           - example/tang-nvs.yaml
           - example/tang-nvs-password.yaml
           - tests/tang-test.yaml
+        # Empty: ESPHome's default, ESP-IDF 6 with Mbed TLS 4.
+        idf: [""]
+        include:
+          # ESP-IDF 5 with Mbed TLS 3.6, as the dev shell builds. The
+          # password example runs every crypto path.
+          - config: example/tang-nvs-password.yaml
+            idf: "5.5.6"
     env:
-      # The version the flake pins; bump both together.
-      ESPHOME_VERSION: "2026.8.0"
+      # Newer than the flake's 2026.8, for ESP-IDF 6 by default.
+      ESPHOME_VERSION: "2026.12.2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -51,16 +58,20 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/esphome
-          key: esphome-${{ env.ESPHOME_VERSION }}-${{ runner.os }}
+          key: esphome-${{ env.ESPHOME_VERSION }}-${{ matrix.idf || 'default' }}-${{ runner.os }}
       - name: Dummy secrets
         run: |
           for dir in example tests; do
             cat > "$dir/secrets.yaml" <<SECRETS
           wifi_ssid: ssid
           wifi_password: password
-          api_encryption_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          api_encryption_key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
           ota_password: ota
           tang_admin_token: token
           SECRETS
           done
+      - name: Pin ESP-IDF ${{ matrix.idf }}
+        if: matrix.idf
+        run: |
+          sed -i 's/^    type: esp-idf$/&\n    version: "${{ matrix.idf }}"/' ${{ matrix.config }}
       - run: esphome compile ${{ matrix.config }}

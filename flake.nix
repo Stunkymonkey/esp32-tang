@@ -31,6 +31,30 @@
           exec -a "$0" ${upstream}/bin/.esphome-wrapped "$@"
         '';
 
+        unstable = nixpkgs-unstable.legacyPackages.${system};
+        hostTests = pkgs: mbedtls: pkgs.stdenv.mkDerivation {
+          name = "tang-server-host-tests-mbedtls-${mbedtls.version}";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./components ./tests/host ./verify_tang.py ];
+          };
+          buildInputs = [ mbedtls ];
+          nativeBuildInputs = [
+            pkgs.pkg-config
+            (pkgs.python3.withPackages (ps: [ ps.cryptography ps.requests ]))
+          ];
+          # ESPHome pins this ArduinoJson for its json component.
+          ARDUINOJSON = pkgs.fetchurl {
+            url = "https://github.com/bblanchon/ArduinoJson/releases/download/v7.4.3/ArduinoJson-v7.4.3.h";
+            hash = "sha256-q1+7gmi4RrX0vFpf7hG7LJb3uLhG9b72VAr7apzHals=";
+          };
+          dontConfigure = true;
+          buildPhase = ''
+            OUT_DIR=$TMPDIR/host bash tests/host/run.sh
+          '';
+          installPhase = "touch $out";
+        };
+
         # verify_tang.py with its Python dependencies pinned. A separate
         # command rather than a python3 in the dev shell, which would shadow
         # the one ESP-IDF brings and the esphome wrapper relies on.
@@ -74,7 +98,7 @@
               cat > $dir/secrets.yaml <<EOF
             wifi_ssid: ssid
             wifi_password: password
-            api_encryption_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            api_encryption_key: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
             ota_password: ota
             tang_admin_token: token
             EOF
@@ -89,28 +113,12 @@
           '';
 
         # tang_crypto and key_store built for the host with sanitizers, and
-        # checked against Python's cryptography; see tests/host/run.sh.
-        checks.host-tests = pkgs.stdenv.mkDerivation {
-          name = "tang-server-host-tests";
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [ ./components ./tests/host ./verify_tang.py ];
-          };
-          buildInputs = [ pkgs.mbedtls ];
-          nativeBuildInputs = [
-            (pkgs.python3.withPackages (ps: [ ps.cryptography ps.requests ]))
-          ];
-          # ESPHome pins this ArduinoJson for its json component.
-          ARDUINOJSON = pkgs.fetchurl {
-            url = "https://github.com/bblanchon/ArduinoJson/releases/download/v7.4.3/ArduinoJson-v7.4.3.h";
-            hash = "sha256-q1+7gmi4RrX0vFpf7hG7LJb3uLhG9b72VAr7apzHals=";
-          };
-          dontConfigure = true;
-          buildPhase = ''
-            OUT_DIR=$TMPDIR/host bash tests/host/run.sh
-          '';
-          installPhase = "touch $out";
-        };
+        # checked against Python's cryptography; see tests/host/run.sh. Once
+        # with Mbed TLS 3.6, as in ESP-IDF 5, and once with 4.x, as in ESP-IDF 6.
+        # The locked nixpkgs predates Mbed TLS 4, so that check comes whole from
+        # nixpkgs-unstable.
+        checks.host-tests = hostTests pkgs pkgs.mbedtls;
+        checks.host-tests-mbedtls4 = hostTests unstable unstable.mbedtls_4;
 
         devShells.default = pkgs.mkShell {
           name = "esp32-tang-dev";

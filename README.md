@@ -220,11 +220,11 @@ The driver writes VM disk images into the current directory, so run it from a sc
 
 ### Without a device: `nix flake check` and CI
 
-`nix flake check` runs two checks that need no device:
+`nix flake check` runs three checks that need no device:
 - `examples`: `esphome config` on the three examples and `tests/tang-test.yaml`, with dummy secrets;
-- `host-tests`: [tests/host/run.sh](tests/host/run.sh) builds `tang_crypto` and `key_store` for Linux, with AddressSanitizer and UndefinedBehaviorSanitizer, and checks them against Python's `cryptography` and `hashlib`: `/adv` signatures, `/rec` exchanges, thumbprints, key parsing, PBKDF2 and the stored record's format, decrypted independently.
+- `host-tests` and `host-tests-mbedtls4`: [tests/host/run.sh](tests/host/run.sh) builds `tang_crypto` and `key_store` for Linux, with AddressSanitizer and UndefinedBehaviorSanitizer, and checks them against Python's `cryptography` and `hashlib`: `/adv` signatures, `/rec` exchanges, thumbprints, key parsing, PBKDF2 and the stored record's format, decrypted independently. The first check builds against Mbed TLS 3.6, as in ESP-IDF 5, and the second against 4.x, as in ESP-IDF 6.
 
-GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `nix flake check` and builds the firmware for every example and the test configuration, on every pull request and on `main`. The checks against a device above stay manual: run them before merging changes to the component.
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `nix flake check` and builds the firmware for every example and the test configuration with ESP-IDF 6, plus `tang-nvs-password.yaml` with ESP-IDF 5.5, on every pull request and on `main`. The checks against a device above stay manual: run them before merging changes to the component.
 
 ## Useful Links
 

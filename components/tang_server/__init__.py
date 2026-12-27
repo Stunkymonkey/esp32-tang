@@ -144,9 +144,20 @@ async def to_code(config):
             trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
             await automation.build_automation(trigger, args, conf)
 
-    # ES512 signatures for P-521 and the S384/S512 thumbprints. ESPHome turns
-    # SHA-384/512 off on ESP-IDF 6 unless a component asks for them.
+    # On ESP-IDF 6 builds without TLS, ESPHome trims mbedTLS to what it uses
+    # itself. Keep what the Tang protocol needs; a value the user sets in
+    # sdkconfig_options still wins.
+    # ES512 signatures for P-521 and the S384/S512 thumbprints.
     esp32.require_mbedtls_sha512()
+    # Elliptic curves at all: the keys, ES256/ES512 and ECMR.
+    if hasattr(esp32, "require_mbedtls_ecp"):
+        esp32.require_mbedtls_ecp()
+    # P-521, and SHA-1 for the S1 thumbprints Clevis looks keys up by. Wi-Fi
+    # keeps SHA-1, Ethernet does not. ESPHome has no helper for either; the
+    # older versions that lack set_idf_sdkconfig_default() trim neither.
+    if hasattr(esp32, "set_idf_sdkconfig_default"):
+        esp32.set_idf_sdkconfig_default("CONFIG_MBEDTLS_ECP_DP_SECP521R1_ENABLED", True)
+        esp32.set_idf_sdkconfig_default("CONFIG_MBEDTLS_SHA1_C", True)
 
 
 TANG_SERVER_ID_SCHEMA = automation.maybe_simple_id(

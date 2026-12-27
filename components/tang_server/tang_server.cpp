@@ -48,7 +48,7 @@ void TangServer::setup() {
     // here on the main loop's stack rather than on the first request in the
     // httpd task, whose stack is small.
     LockGuard guard(this->lock_);
-    if (init_rng() != 0)
+    if (init_crypto() != PSA_SUCCESS)
       this->set_last_error_("Cannot seed the random number generator");
   }
   if (this->key_storage_ == KeyStorage::NVS)
