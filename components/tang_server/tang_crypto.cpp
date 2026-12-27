@@ -1,3 +1,8 @@
+// Mbed TLS 4 declares the ECP module, which ECMR needs, only with this
+// macro, and only the first time its header is read. Defined before any
+// header, in case one of them pulls it in; Mbed TLS 3.6 ignores it.
+#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+
 #include "tang_crypto.h"
 
 #include <algorithm>
@@ -7,13 +12,12 @@
 
 #include <esp_heap_caps.h>
 #include <mbedtls/base64.h>
-#include <mbedtls/ctr_drbg.h>
-#include <mbedtls/ecdsa.h>
-#include <mbedtls/entropy.h>
 #include <mbedtls/platform_util.h>
-#include <mbedtls/sha1.h>
-#include <mbedtls/sha256.h>
-#include <mbedtls/sha512.h>
+#if __has_include(<mbedtls/private/ecp.h>)
+#include <mbedtls/private/ecp.h>  // Mbed TLS 4
+#else
+#include <mbedtls/ecp.h>  // Mbed TLS 3.6
+#endif
 
 #include "esphome/core/log.h"
 
@@ -27,7 +31,7 @@ const char *const TANG_THP_ALGS[TANG_THP_ALG_COUNT] = {"S1", "S224", "S256", "S3
 
 TangKey::~TangKey() { mbedtls_platform_zeroize(this->private_key, sizeof(this->private_key)); }
 
-const char *TangKey::crv() const { return this->curve_id == MBEDTLS_ECP_DP_SECP521R1 ? "P-521" : "P-256"; }
+const char *TangKey::crv() const { return this->curve == Curve::P521 ? "P-521" : "P-256"; }
 
 const std::string &TangKey::thp_by_alg(const char *alg) const {
   for (size_t i = 0; i < TANG_THP_ALG_COUNT; i++) {
@@ -77,34 +81,27 @@ WipingAllocator *WipingAllocator::instance() {
   return &allocator;
 }
 
-// --- RNG ---
+// --- PSA ---
 
-namespace {
-mbedtls_entropy_context entropy;      // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
-mbedtls_ctr_drbg_context ctr_drbg;    // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
-bool rng_initialized = false;         // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
-}  // namespace
+psa_status_t init_crypto() {
+  // Does nothing once it has succeeded; ESP-IDF 6 already calls it at boot.
+  psa_status_t status = psa_crypto_init();
+  if (status != PSA_SUCCESS)
+    ESP_LOGE(TAG, "psa_crypto_init failed: %d", static_cast<int>(status));
+  return status;
+}
 
-int init_rng() {
-  if (rng_initialized)
-    return 0;
-
-  mbedtls_entropy_init(&entropy);
-  mbedtls_ctr_drbg_init(&ctr_drbg);
-
-  const char *pers = "esp32_tang_server";
-  int ret = mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy, (const unsigned char *) pers,
-                                  strlen(pers));
-  if (ret != 0) {
-    ESP_LOGE(TAG, "mbedtls_ctr_drbg_seed failed: -0x%04x", -ret);
-    // Release what the init calls set up, so a retry starts clean.
-    mbedtls_ctr_drbg_free(&ctr_drbg);
-    mbedtls_entropy_free(&entropy);
-    return ret;
-  }
-
-  rng_initialized = true;
-  return 0;
+psa_status_t PsaKey::import(psa_key_type_t type, psa_key_usage_t usage, psa_algorithm_t alg, const uint8_t *data,
+                            size_t len) {
+  psa_status_t status = init_crypto();
+  if (status != PSA_SUCCESS)
+    return status;
+  // The size follows from the data: 32 bytes for P-256, 66 for P-521.
+  psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attributes, type);
+  psa_set_key_usage_flags(&attributes, usage);
+  psa_set_key_algorithm(&attributes, alg);
+  return psa_import_key(&attributes, data, len, &this->id);
 }
 
 // --- Base64URL ---
@@ -158,38 +155,32 @@ std::string jwk_canonical_ec(const char *crv, const std::string &x, const std::s
   return std::string(R"({"crv":")") + crv + R"(","kty":"EC","x":")" + x + R"(","y":")" + y + R"("})";
 }
 
-/// The Base64URL thumbprint of a canonical JWK, or an empty string if the
-/// algorithm is unknown.
-std::string jwk_thumbprint(const std::string &jwk_json, const char *alg) {
-  const auto *input = reinterpret_cast<const uint8_t *>(jwk_json.data());
-  size_t input_len = jwk_json.size();
-  uint8_t digest[64];
-  size_t digest_len;
+psa_algorithm_t thumbprint_hash(const char *alg) {
+  if (strcmp(alg, "S1") == 0)
+    return PSA_ALG_SHA_1;
+  if (strcmp(alg, "S224") == 0)
+    return PSA_ALG_SHA_224;
+  if (strcmp(alg, "S256") == 0)
+    return PSA_ALG_SHA_256;
+  if (strcmp(alg, "S384") == 0)
+    return PSA_ALG_SHA_384;
+  if (strcmp(alg, "S512") == 0)
+    return PSA_ALG_SHA_512;
+  return PSA_ALG_NONE;
+}
 
-  if (strcmp(alg, "S1") == 0) {
-    if (mbedtls_sha1(input, input_len, digest) != 0)
-      return {};
-    digest_len = 20;
-  } else if (strcmp(alg, "S224") == 0) {
-    if (mbedtls_sha256(input, input_len, digest, 1) != 0)
-      return {};
-    digest_len = 28;
-  } else if (strcmp(alg, "S256") == 0) {
-    if (mbedtls_sha256(input, input_len, digest, 0) != 0)
-      return {};
-    digest_len = 32;
-  } else if (strcmp(alg, "S384") == 0) {
-    if (mbedtls_sha512(input, input_len, digest, 1) != 0)
-      return {};
-    digest_len = 48;
-  } else if (strcmp(alg, "S512") == 0) {
-    if (mbedtls_sha512(input, input_len, digest, 0) != 0)
-      return {};
-    digest_len = 64;
-  } else {
+/// The Base64URL thumbprint of a canonical JWK, or an empty string if the
+/// algorithm is unknown or not in this build. ESPHome leaves SHA-224 out of
+/// ESP-IDF 6 builds without TLS, so S224 lookups find no key there.
+std::string jwk_thumbprint(const std::string &jwk_json, const char *alg) {
+  uint8_t digest[PSA_HASH_MAX_SIZE];
+  size_t digest_len = 0;
+  psa_status_t status = psa_hash_compute(thumbprint_hash(alg), reinterpret_cast<const uint8_t *>(jwk_json.data()),
+                                         jwk_json.size(), digest, sizeof(digest), &digest_len);
+  if (status != PSA_SUCCESS) {
+    ESP_LOGD(TAG, "No %s thumbprint: %d", alg, static_cast<int>(status));
     return {};
   }
-
   return base64_url_encode(digest, digest_len);
 }
 
@@ -197,124 +188,97 @@ std::string jwk_thumbprint(const std::string &jwk_json, const char *alg) {
 /// never uses a "kid" member, so the thumbprints are authoritative. The kid
 /// supplied at provisioning time is still accepted for clients that use it.
 bool key_matches_id(const TangKey &key, const std::string &id) {
-  if (!key.kid.empty() && key.kid == id)
+  // A thumbprint this build cannot compute is empty and matches nothing.
+  if (id.empty())
+    return false;
+  if (key.kid == id)
     return true;
   return std::find(key.thp.begin(), key.thp.end(), id) != key.thp.end();
 }
 
 // --- EC operations ---
 
+psa_key_type_t key_pair_type() { return PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1); }
+
+/// ES256 or ES512: ECDSA with the hash that matches the curve.
+psa_algorithm_t signature_alg(Curve curve) {
+  return PSA_ALG_ECDSA(curve == Curve::P521 ? PSA_ALG_SHA_512 : PSA_ALG_SHA_256);
+}
+
 /// Checks that a private key belongs to a public key: pub_key (X || Y) must
-/// be a valid point equal to priv_key * G.
-bool ec_keypair_matches(const uint8_t *priv_key, const uint8_t *pub_key, mbedtls_ecp_group_id curve_id,
-                        size_t key_len) {
-  if (init_rng() != 0)
+/// equal priv_key * G, which also makes it a valid point.
+bool ec_keypair_matches(const uint8_t *priv_key, const uint8_t *pub_key, size_t key_len) {
+  // Exporting the public half needs no usage flag. The import rejects a
+  // scalar that is zero or not below the group order.
+  PsaKey key;
+  psa_status_t status = key.import(key_pair_type(), 0, PSA_ALG_NONE, priv_key, key_len);
+  uint8_t point[PSA_EXPORT_PUBLIC_KEY_MAX_SIZE];
+  size_t point_len = 0;
+  if (status == PSA_SUCCESS)
+    status = psa_export_public_key(key.id, point, sizeof(point), &point_len);
+  if (status != PSA_SUCCESS) {
+    ESP_LOGD(TAG, "ec_keypair_matches failed: %d", static_cast<int>(status));
     return false;
-
-  mbedtls_ecp_keypair pub, prv;
-  mbedtls_ecp_keypair_init(&pub);
-  mbedtls_ecp_keypair_init(&prv);
-
-  // Uncompressed point encoding: 0x04 || X || Y
-  uint8_t point[133];
-  point[0] = 0x04;
-  memcpy(point + 1, pub_key, 2 * key_len);
-
-  int ret = mbedtls_ecp_read_key(curve_id, &prv, priv_key, key_len);
-  if (ret == 0)
-    ret = mbedtls_ecp_group_load(&pub.MBEDTLS_PRIVATE(grp), curve_id);
-  if (ret == 0) {
-    ret = mbedtls_ecp_point_read_binary(&pub.MBEDTLS_PRIVATE(grp), &pub.MBEDTLS_PRIVATE(Q), point, 1 + 2 * key_len);
   }
-  if (ret == 0)
-    ret = mbedtls_ecp_check_pubkey(&pub.MBEDTLS_PRIVATE(grp), &pub.MBEDTLS_PRIVATE(Q));
-  // check_pub_priv() compares pub.Q with prv.Q and then prv.Q with d * G,
-  // but read_key() only sets d. Give prv the claimed public point.
-  if (ret == 0)
-    ret = mbedtls_ecp_copy(&prv.MBEDTLS_PRIVATE(Q), &pub.MBEDTLS_PRIVATE(Q));
-  if (ret == 0)
-    ret = mbedtls_ecp_check_pub_priv(&pub, &prv, mbedtls_ctr_drbg_random, &ctr_drbg);
+  // Uncompressed point encoding: 0x04 || X || Y
+  return point_len == 1 + 2 * key_len && point[0] == 0x04 && memcmp(point + 1, pub_key, 2 * key_len) == 0;
+}
 
-  // Frees and wipes the copy of the private key.
-  mbedtls_ecp_keypair_free(&pub);
-  mbedtls_ecp_keypair_free(&prv);
-
-  if (ret != 0) {
-    ESP_LOGD(TAG, "ec_keypair_matches failed: -0x%04x", -ret);
+/// ES256 or ES512 signature (R || S, key_len bytes each) over a message.
+bool sign_message(const TangKey &key, const std::string &message, uint8_t *signature) {
+  psa_algorithm_t alg = signature_alg(key.curve);
+  PsaKey psa_key;
+  psa_status_t status = psa_key.import(key_pair_type(), PSA_KEY_USAGE_SIGN_MESSAGE, alg, key.private_key, key.key_len);
+  size_t signature_len = 0;
+  if (status == PSA_SUCCESS) {
+    status = psa_sign_message(psa_key.id, alg, reinterpret_cast<const uint8_t *>(message.data()), message.size(),
+                              signature, 2 * key.key_len, &signature_len);
+  }
+  if (status != PSA_SUCCESS || signature_len != 2 * key.key_len) {
+    ESP_LOGE(TAG, "sign_message failed: %d", static_cast<int>(status));
     return false;
   }
   return true;
 }
 
-/// ECDSA signature (R || S, key_len bytes each) over a hash.
-bool sign_data(const uint8_t *priv_key, mbedtls_ecp_group_id curve_id, size_t key_len, const uint8_t *hash,
-               size_t hash_len, uint8_t *signature) {
-  if (init_rng() != 0)
-    return false;
-
-  mbedtls_ecp_group grp;
-  mbedtls_mpi d, r, s;
-  mbedtls_ecp_group_init(&grp);
-  mbedtls_mpi_init(&d);
-  mbedtls_mpi_init(&r);
-  mbedtls_mpi_init(&s);
-
-  int ret = mbedtls_ecp_group_load(&grp, curve_id);
-  if (ret == 0)
-    ret = mbedtls_mpi_read_binary(&d, priv_key, key_len);
-  if (ret == 0)
-    ret = mbedtls_ecdsa_sign(&grp, &r, &s, &d, hash, hash_len, mbedtls_ctr_drbg_random, &ctr_drbg);
-  if (ret == 0)
-    ret = mbedtls_mpi_write_binary(&r, signature, key_len);
-  if (ret == 0)
-    ret = mbedtls_mpi_write_binary(&s, signature + key_len, key_len);
-
-  mbedtls_ecp_group_free(&grp);
-  mbedtls_mpi_free(&d);
-  mbedtls_mpi_free(&r);
-  mbedtls_mpi_free(&s);
-
-  if (ret != 0) {
-    ESP_LOGE(TAG, "sign_data failed: -0x%04x", -ret);
-    return false;
-  }
-  return true;
+/// The random source for the ECP module's countermeasures.
+int psa_random(void * /*unused*/, unsigned char *output, size_t len) {
+  return psa_generate_random(output, len) == PSA_SUCCESS ? 0 : MBEDTLS_ERR_ECP_RANDOM_FAILED;
 }
 
 /// ECMR: multiplies the client's point (X || Y) by the server's private key.
+/// Not PSA: its ECDH yields only the X coordinate of the product, and
+/// McCallum-Relyea needs the whole point.
 /// @return 0 on success, or an mbedTLS error; MBEDTLS_ERR_ECP_INVALID_KEY
 /// means the client sent a point that is not on the curve.
-int compute_ecdh_shared_secret(const uint8_t *eph_pub_key, const uint8_t *priv_key, mbedtls_ecp_group_id curve_id,
-                               size_t key_len, uint8_t *result_pub_key) {
-  int ret = init_rng();
-  if (ret != 0)
-    return ret;
+int ecmr_multiply(const uint8_t *client_pub_key, const TangKey &key, uint8_t *result_pub_key) {
+  int ret = init_crypto() == PSA_SUCCESS ? 0 : MBEDTLS_ERR_ECP_RANDOM_FAILED;
+  size_t key_len = key.key_len;
 
   mbedtls_ecp_group grp;
   mbedtls_ecp_point Q;
   mbedtls_mpi d;
-
   mbedtls_ecp_group_init(&grp);
   mbedtls_ecp_point_init(&Q);
   mbedtls_mpi_init(&d);
 
-  ret = mbedtls_ecp_group_load(&grp, curve_id);
+  // Uncompressed point encoding: 0x04 || X || Y
+  uint8_t buffer[133];  // 1 + 66 + 66 for P-521
+  buffer[0] = 0x04;
+  memcpy(buffer + 1, client_pub_key, 2 * key_len);
+
   if (ret == 0)
-    ret = mbedtls_mpi_read_binary(&d, priv_key, key_len);
+    ret = mbedtls_ecp_group_load(&grp, key.curve == Curve::P521 ? MBEDTLS_ECP_DP_SECP521R1 : MBEDTLS_ECP_DP_SECP256R1);
   if (ret == 0)
-    ret = mbedtls_mpi_read_binary(&Q.MBEDTLS_PRIVATE(X), eph_pub_key, key_len);
+    ret = mbedtls_mpi_read_binary(&d, key.private_key, key_len);
   if (ret == 0)
-    ret = mbedtls_mpi_read_binary(&Q.MBEDTLS_PRIVATE(Y), eph_pub_key + key_len, key_len);
-  if (ret == 0)
-    ret = mbedtls_mpi_lset(&Q.MBEDTLS_PRIVATE(Z), 1);
+    ret = mbedtls_ecp_point_read_binary(&grp, &Q, buffer, 1 + 2 * key_len);
   if (ret == 0)
     ret = mbedtls_ecp_check_pubkey(&grp, &Q);
   if (ret == 0)
-    ret = mbedtls_ecp_mul(&grp, &Q, &d, &Q, mbedtls_ctr_drbg_random, &ctr_drbg);
+    ret = mbedtls_ecp_mul(&grp, &Q, &d, &Q, psa_random, nullptr);
 
-  // Uncompressed export normalizes Z: 0x04 || X || Y
   size_t out_len = 0;
-  uint8_t buffer[133];  // 1 + 66 + 66 for P-521
   if (ret == 0)
     ret = mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED, &out_len, buffer, sizeof(buffer));
   if (ret == 0) {
@@ -328,10 +292,11 @@ int compute_ecdh_shared_secret(const uint8_t *eph_pub_key, const uint8_t *priv_k
 
   mbedtls_ecp_group_free(&grp);
   mbedtls_ecp_point_free(&Q);
+  // Frees and wipes the copy of the private key.
   mbedtls_mpi_free(&d);
 
   if (ret != 0)
-    ESP_LOGD(TAG, "compute_ecdh_shared_secret failed: -0x%04x", -ret);
+    ESP_LOGD(TAG, "ecmr_multiply failed: -0x%04x", static_cast<unsigned>(-ret));
   return ret;
 }
 
@@ -384,10 +349,10 @@ const char *parse_key(JsonObjectConst k, TangKey &key) {
 
   const char *crv = k["crv"] | "";
   if (strcmp(crv, "P-521") == 0) {
-    key.curve_id = MBEDTLS_ECP_DP_SECP521R1;
+    key.curve = Curve::P521;
     key.key_len = 66;
   } else if (strcmp(crv, "P-256") == 0) {
-    key.curve_id = MBEDTLS_ECP_DP_SECP256R1;
+    key.curve = Curve::P256;
     key.key_len = 32;
   } else {
     return "crv is not P-256 or P-521";
@@ -399,7 +364,7 @@ const char *parse_key(JsonObjectConst k, TangKey &key) {
 
   // A mismatched pair would advertise one key and sign or exchange with
   // another, which clients can only detect as a broken server.
-  if (!ec_keypair_matches(key.private_key, key.public_key, key.curve_id, key.key_len))
+  if (!ec_keypair_matches(key.private_key, key.public_key, key.key_len))
     return "d does not match x/y";
 
   // Optional: tang's own .jwk files carry no "kid".
@@ -413,18 +378,6 @@ const char *parse_key(JsonObjectConst k, TangKey &key) {
   for (size_t i = 0; i < TANG_THP_ALG_COUNT; i++)
     key.thp[i] = jwk_thumbprint(canonical, TANG_THP_ALGS[i]);
   return nullptr;
-}
-
-void hash_for_curve(mbedtls_ecp_group_id curve_id, const std::string &input, uint8_t *hash, size_t &hash_len) {
-  const auto *data = reinterpret_cast<const uint8_t *>(input.data());
-  // SHA-512 for ES512 (P-521), SHA-256 for ES256 (P-256)
-  if (curve_id == MBEDTLS_ECP_DP_SECP521R1) {
-    mbedtls_sha512(data, input.size(), hash, 0);
-    hash_len = 64;
-  } else {
-    mbedtls_sha256(data, input.size(), hash, 0);
-    hash_len = 32;
-  }
 }
 
 }  // namespace
@@ -522,7 +475,7 @@ Result build_adv(const std::vector<TangKey> &keys, const std::string &thp) {
   JsonArray jwks = doc["keys"].to<JsonArray>();
   for (const auto &key : keys) {
     JsonObject k = jwks.add<JsonObject>();
-    bool p521 = key.curve_id == MBEDTLS_ECP_DP_SECP521R1;
+    bool p521 = key.curve == Curve::P521;
     bool sign = key.usage == KeyUsage::SIGN;
     k["kty"] = "EC";
     k["crv"] = key.crv();
@@ -537,7 +490,7 @@ Result build_adv(const std::vector<TangKey> &keys, const std::string &thp) {
   serializeJson(doc, payload_json);
 
   // 2. The JWS protected header
-  const char *header_json = signing_key->curve_id == MBEDTLS_ECP_DP_SECP521R1
+  const char *header_json = signing_key->curve == Curve::P521
                                 ? R"({"alg":"ES512","cty":"jwk-set+json"})"
                                 : R"({"alg":"ES256","cty":"jwk-set+json"})";
 
@@ -547,12 +500,8 @@ Result build_adv(const std::vector<TangKey> &keys, const std::string &thp) {
       base64_url_encode(reinterpret_cast<const uint8_t *>(payload_json.data()), payload_json.size());
   std::string signing_input = protected_header + "." + payload_b64;
 
-  uint8_t hash[64];
-  size_t hash_len;
-  hash_for_curve(signing_key->curve_id, signing_input, hash, hash_len);
-
   uint8_t signature[132];  // R || S, 66 bytes each for P-521
-  if (!sign_data(signing_key->private_key, signing_key->curve_id, signing_key->key_len, hash, hash_len, signature))
+  if (!sign_message(*signing_key, signing_input, signature))
     return Result::text(500, "Signing failed");
 
   // 4. Flattened JWS JSON serialization
@@ -597,8 +546,7 @@ Result exchange(const std::vector<TangKey> &keys, const std::string &thp, const 
     return Result::text(400, "Invalid x/y coordinates length");
 
   uint8_t shared_point[132];  // X || Y
-  int ret = compute_ecdh_shared_secret(client_pub, exchange_key->private_key, exchange_key->curve_id, key_len,
-                                       shared_point);
+  int ret = ecmr_multiply(client_pub, *exchange_key, shared_point);
   if (ret == MBEDTLS_ERR_ECP_INVALID_KEY)
     return Result::text(400, "Client key is not a point on the curve");
   if (ret != 0)

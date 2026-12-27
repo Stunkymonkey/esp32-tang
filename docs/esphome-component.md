@@ -114,7 +114,7 @@ The record starts with a fixed magic number and a format version, followed by th
   - **Key derivation:** PBKDF2-HMAC-SHA256(password, salt, iterations) produces a 32-byte AES-256-GCM key.
   - **Additional authenticated data:** bytes 0–36 (the header), so the version and parameters cannot be changed without failing the tag check.
   - **Wrong password:** the GCM tag check fails. The device cannot tell a wrong password from a corrupted record, and treats both as an authentication failure.
-  - **When it runs:** encryption runs once, on the first `/activate`, which also generates the salt and nonce on the device. Decryption runs on every later `/activate`. Both use mbedTLS. The password is never stored.
+  - **When it runs:** encryption runs once, on the first `/activate`, which also generates the salt and nonce on the device. Decryption runs on every later `/activate`. Both use PSA Crypto. The password is never stored.
   - **Cost:** on an ESP32, one PBKDF2 iteration takes about 100 µs, so the default of 20000 iterations makes an activation take about 2 s through the action or the button. Through `/activate` it takes about 3.4 s: the extra time only appears while an HTTP request waits for the activation task, for a reason not found yet. 100000 iterations took 10 s. The derivation yields every 1000 iterations, so the task watchdog does not trip at any count. The count is stored in the record, so changing `pbkdf2_iterations` only affects keys stored afterwards.
 
 Both payloads are the same JSON `/provision` accepts, so every path goes through one parser with one set of checks. These checks are:
@@ -136,7 +136,7 @@ In that case the device boots `unprovisioned`, logs a warning and sets the `last
 
 ### Secrets in RAM
 
-Deactivate and wipe overwrite the private keys in RAM with `mbedtls_platform_zeroize` before freeing them. The same applies to:
+Deactivate and wipe overwrite the private keys in RAM with `mbedtls_platform_zeroize` before freeing them. A key is imported into PSA Crypto only for one operation, and destroying it afterwards wipes PSA's copy. The same applies to:
 - the password from `/activate`, the action or the button, once the attempt has finished;
 - the derived AES key;
 - the decrypted `{"keys": [...]}` JSON, once it has been parsed;
@@ -247,7 +247,7 @@ All endpoints are at the root, so the Clevis URL is `http://<device>`. The paths
 
 ### Thumbprints
 
-Like tangd, `/adv/<thp>` and `/rec/<thp>` accept a key's RFC 7638 thumbprint in any hash tangd supports: S1, S224, S256, S384 and S512 (`TANG_THP_ALGS` in `tang_crypto`). Clevis uses jose's default, S1. Only S1 would be enough for Clevis, but checking all of them keeps the device interchangeable with tangd. `/status` reports S1 and S256 for each key.
+Like tangd, `/adv/<thp>` and `/rec/<thp>` accept a key's RFC 7638 thumbprint in any hash tangd supports: S1, S224, S256, S384 and S512 (`TANG_THP_ALGS` in `tang_crypto`). Clevis uses jose's default, S1. Only S1 would be enough for Clevis, but checking all of them keeps the device interchangeable with tangd. `/status` reports S1 and S256 for each key. On ESP-IDF 6, ESPHome leaves SHA-224 out unless TLS is in the build, and then no key has an S224 thumbprint. Clevis does not use S224.
 
 ### Request handling
 
@@ -646,3 +646,13 @@ Where the implementation differs from this design as it was first agreed, or fro
 - **`admin_token` and the action's `password` are marked `cv.sensitive()`**, so `esphome config` redacts them after ESPHome 2026.12 drops its name heuristic.
 - **The flash encryption guide in the README is untested on hardware.** Enabling flash encryption burns eFuses irreversibly; it was written from the ESP-IDF 5.5 sources and documentation.
 - **The implementation plan was deleted**, as planned; its deviations and measurements moved here.
+
+#### ESP-IDF 6
+
+ESPHome 2026.12 builds with ESP-IDF 6.1 by default. ESP-IDF 6 ships Mbed TLS 4, which drops the old crypto API (`gcm.h`, `ecdsa.h`, `ctr_drbg.h` and others) in favour of PSA Crypto ([#7](https://github.com/Stunkymonkey/esp32-tang/issues/7)).
+- **The crypto code uses PSA Crypto**, which Mbed TLS 3.6 (ESP-IDF 5) offers too, so one code path serves both: hashes, the HMAC in the PBKDF2 loop, AES-GCM, ES256/ES512 signatures, and the key-pair check, which imports `d` and compares the exported public key with `x`/`y`. The record format and the PBKDF2 results are unchanged.
+- **ECMR still uses the ECP module.** PSA's ECDH returns only the X coordinate of the product, but McCallum-Relyea needs the whole point. Mbed TLS 4 keeps the ECP functions as a private API, declared with `MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS`; ESP-IDF 6's own `mbedtls/ecp.h` does the same.
+- **No DRBG of its own.** PSA Crypto's random generator replaces the CTR-DRBG. `setup()` still initializes it first, on the main loop's stack.
+- **The GCM context is on the stack again**, in PSA's one-shot calls. Step 6 moved encryption and decryption from the httpd task into the activation task, which has 8 KB.
+- **The component asks ESPHome to keep ECC, P-521 and SHA-1.** On ESP-IDF 6 builds without TLS, ESPHome drops every curve but P-256 and, without Wi-Fi, SHA-1. It also drops SHA-224, which no option brings back, so S224 thumbprints are missing there.
+- **The host tests run against Mbed TLS 3.6 and 4.x** (`checks.host-tests` and `checks.host-tests-mbedtls4`). CI builds the firmware with ESPHome 2026.12, so with ESP-IDF 6.1. It also builds `tang-nvs-password.yaml` with ESP-IDF 5.5.

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <nvs.h>
+#include <psa/crypto.h>
 
 namespace esphome::tang_server {
 
@@ -56,8 +57,8 @@ class KeyStore {
 
 /// PBKDF2-HMAC-SHA256 with a 32-byte output. Yields every 1000 iterations,
 /// so a high count does not starve the idle task and trip the watchdog.
-/// @return 0 on success, or an mbedTLS error.
-int pbkdf2_sha256(const std::string &password, const uint8_t *salt, size_t salt_len, uint32_t iterations,
-                  uint8_t out[32]);
+/// @return PSA_SUCCESS (0) on success, or a PSA error.
+psa_status_t pbkdf2_sha256(const std::string &password, const uint8_t *salt, size_t salt_len, uint32_t iterations,
+                           uint8_t out[32]);
 
 }  // namespace esphome::tang_server
